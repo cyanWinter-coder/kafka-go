@@ -32,17 +32,38 @@ func (k ApiKey) MinVersion() int16 { return k.apiType().minVersion() }
 
 func (k ApiKey) MaxVersion() int16 { return k.apiType().maxVersion() }
 
-func (k ApiKey) SelectVersion(minVersion, maxVersion int16) int16 {
+// SelectVersion returns the highest version of the API that is supported by
+// both this package and a broker advertising the inclusive version range
+// [minVersion, maxVersion].
+//
+// The second return value is false when the version ranges do not overlap,
+// in which case no request should be sent for this API: encoding a message
+// with a version that the broker does not support would produce a payload
+// that the peer cannot decode.
+func (k ApiKey) SelectVersion(minVersion, maxVersion int16) (int16, bool) {
 	min := k.MinVersion()
 	max := k.MaxVersion()
-	switch {
-	case min > maxVersion:
-		return min
-	case max < maxVersion:
-		return max
-	default:
-		return maxVersion
+	if min < minVersion {
+		min = minVersion
 	}
+	if max > maxVersion {
+		max = maxVersion
+	}
+	if min > max {
+		return 0, false
+	}
+	return max, true
+}
+
+// VersionRange represents an inclusive range of versions of a kafka API.
+//
+// Version ranges are usually produced by the API version negotiation that
+// happens when connections are established with a kafka broker, and bound
+// the set of versions that may be used to exchange messages of a given API
+// on a connection.
+type VersionRange struct {
+	MinVersion int16
+	MaxVersion int16
 }
 
 func (k ApiKey) apiType() apiType {
@@ -466,9 +487,9 @@ type Partition struct {
 // when done at v1.
 type RawExchanger interface {
 	// Required should return true when a RawExchange is needed.
-	// The passed in versions are the negotiated versions for the connection
-	// performing the request.
-	Required(versions map[ApiKey]int16) bool
+	// The passed in versions are the negotiated version ranges for the
+	// connection performing the request.
+	Required(versions map[ApiKey]VersionRange) bool
 	// RawExchange is given the raw connection to the broker and the Message
 	// is responsible for writing itself to the connection as well as reading
 	// the response.

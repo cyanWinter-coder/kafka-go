@@ -89,3 +89,25 @@ func (e *TopicPartitionError) Error() string {
 func (e *TopicPartitionError) Unwrap() error {
 	return e.Err
 }
+
+// DecodeError is returned when a response received from a kafka broker could
+// not be decoded.
+//
+// The error carries the API key and version of the response along with the
+// number of bytes that remained undecoded when the failure occurred, which
+// helps diagnosing mismatches between the version used to encode a request
+// and the version of the response sent back by the broker (for example when
+// a broker answers with a shorter response than the requested version
+// defines, a condition that would otherwise surface as a generic EOF).
+type DecodeError struct {
+	ApiKey     ApiKey
+	ApiVersion int16
+	Remain     int
+	Err        error
+}
+
+func (e *DecodeError) Error() string {
+	return fmt.Sprintf("decoding %s v%d response: %v (%d bytes remaining)", e.ApiKey, e.ApiVersion, e.Err, e.Remain)
+}
+
+func (e *DecodeError) Unwrap() error { return e.Err }

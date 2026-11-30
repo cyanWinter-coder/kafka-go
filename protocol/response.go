@@ -9,25 +9,6 @@ import (
 )
 
 func ReadResponse(r io.Reader, apiKey ApiKey, apiVersion int16) (correlationID int32, msg Message, err error) {
-	if i := int(apiKey); i < 0 || i >= len(apiTypes) {
-		err = fmt.Errorf("unsupported api key: %d", i)
-		return
-	}
-
-	t := &apiTypes[apiKey]
-	if t == nil {
-		err = fmt.Errorf("unsupported api: %s", apiNames[apiKey])
-		return
-	}
-
-	minVersion := t.minVersion()
-	maxVersion := t.maxVersion()
-
-	if apiVersion < minVersion || apiVersion > maxVersion {
-		err = fmt.Errorf("unsupported %s version: v%d not in range v%d-v%d", apiKey, apiVersion, minVersion, maxVersion)
-		return
-	}
-
 	d := &decoder{reader: r, remain: 4}
 	size := d.readInt32()
 
@@ -58,6 +39,48 @@ func ReadResponse(r io.Reader, apiKey ApiKey, apiVersion int16) (correlationID i
 		return
 	}
 
+	// The correlation id has been consumed at this point. Every error path
+	// below still drains the remainder of the response frame so that the
+	// connection is left in a consistent state and may be reused for
+	// subsequent requests.
+
+	if i := int(apiKey); i < 0 || i >= len(apiTypes) {
+		err = &DecodeError{
+			ApiKey:     apiKey,
+			ApiVersion: apiVersion,
+			Remain:     d.remain,
+			Err:        fmt.Errorf("unsupported api key: %d", apiKey),
+		}
+		d.discardAll()
+		return
+	}
+
+	t := &apiTypes[apiKey]
+	minVersion := t.minVersion()
+	maxVersion := t.maxVersion()
+
+	if len(t.responses) == 0 {
+		err = &DecodeError{
+			ApiKey:     apiKey,
+			ApiVersion: apiVersion,
+			Remain:     d.remain,
+			Err:        fmt.Errorf("unsupported api: %s", apiKey),
+		}
+		d.discardAll()
+		return
+	}
+
+	if apiVersion < minVersion || apiVersion > maxVersion {
+		err = &DecodeError{
+			ApiKey:     apiKey,
+			ApiVersion: apiVersion,
+			Remain:     d.remain,
+			Err:        fmt.Errorf("unsupported %s version: v%d not in range v%d-v%d", apiKey, apiVersion, minVersion, maxVersion),
+		}
+		d.discardAll()
+		return
+	}
+
 	res := &t.responses[apiVersion-minVersion]
 
 	if res.flexible {
@@ -77,7 +100,12 @@ func ReadResponse(r io.Reader, apiKey ApiKey, apiVersion int16) (correlationID i
 	d.discardAll()
 
 	if err = d.err; err != nil {
-		err = dontExpectEOF(err)
+		err = &DecodeError{
+			ApiKey:     apiKey,
+			ApiVersion: apiVersion,
+			Remain:     d.errRemain,
+			Err:        dontExpectEOF(err),
+		}
 	}
 
 	return

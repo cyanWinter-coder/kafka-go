@@ -70,12 +70,17 @@ type Conn struct {
 type apiVersionMap map[apiKey]ApiVersion
 
 func (v apiVersionMap) negotiate(key apiKey, sortedSupportedVersions ...apiVersion) apiVersion {
-	x := v[key]
+	x, ok := v[key]
+	if !ok {
+		// The broker did not advertise this API, there is no version that
+		// could be used to exchange messages with it.
+		return -1
+	}
 
 	for i := len(sortedSupportedVersions) - 1; i >= 0; i-- {
 		s := sortedSupportedVersions[i]
 
-		if apiVersion(x.MaxVersion) >= s {
+		if apiVersion(x.MinVersion) <= s && s <= apiVersion(x.MaxVersion) {
 			return s
 		}
 	}

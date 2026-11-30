@@ -1197,15 +1197,17 @@ func (g *connGroup) connect(ctx context.Context, addr net.Addr) (*conn, error) {
 		return nil, err
 	}
 	res := r.(*apiversions.Response)
-	ver := make(map[protocol.ApiKey]int16, len(res.ApiKeys))
+	ver := make(map[protocol.ApiKey]protocol.VersionRange, len(res.ApiKeys))
 
 	if res.ErrorCode != 0 {
 		return nil, fmt.Errorf("negotating API versions with kafka broker at %s: %w", g.addr, Error(res.ErrorCode))
 	}
 
 	for _, r := range res.ApiKeys {
-		apiKey := protocol.ApiKey(r.ApiKey)
-		ver[apiKey] = apiKey.SelectVersion(r.MinVersion, r.MaxVersion)
+		ver[protocol.ApiKey(r.ApiKey)] = protocol.VersionRange{
+			MinVersion: r.MinVersion,
+			MaxVersion: r.MaxVersion,
+		}
 	}
 
 	pc.SetVersions(ver)

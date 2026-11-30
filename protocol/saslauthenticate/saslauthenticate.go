@@ -22,9 +22,17 @@ func (r *Request) RawExchange(rw io.ReadWriter) (protocol.Message, error) {
 	return r.readResp(rw)
 }
 
-func (*Request) Required(versions map[protocol.ApiKey]int16) bool {
+func (*Request) Required(versions map[protocol.ApiKey]protocol.VersionRange) bool {
 	const v0 = 0
-	return versions[protocol.SaslHandshake] == v0
+	r, ok := versions[protocol.SaslHandshake]
+	if !ok {
+		// When no version negotiation was performed the connection falls
+		// back to version zero of the SASL Handshake API, which requires
+		// the raw exchange.
+		return true
+	}
+	v, ok := protocol.SaslHandshake.SelectVersion(r.MinVersion, r.MaxVersion)
+	return ok && v == v0
 }
 
 func (r *Request) writeTo(w io.Writer) error {

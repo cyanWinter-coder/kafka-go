@@ -22,8 +22,12 @@ type decoder struct {
 	remain int
 	buffer [8]byte
 	err    error
-	table  *crc32.Table
-	crc32  uint32
+	// errRemain records the value of remain at the time the decoder entered
+	// its error state, before the rest of the input was discarded. It is
+	// only meaningful when err is not nil.
+	errRemain int
+	table     *crc32.Table
+	crc32     uint32
 }
 
 func (d *decoder) Reset(r io.Reader, n int) {
@@ -31,6 +35,7 @@ func (d *decoder) Reset(r io.Reader, n int) {
 	d.remain = n
 	d.buffer = [8]byte{}
 	d.err = nil
+	d.errRemain = 0
 	d.table = nil
 	d.crc32 = 0
 }
@@ -172,6 +177,7 @@ func (d *decoder) writeTo(w io.Writer, n int) {
 func (d *decoder) setError(err error) {
 	if d.err == nil && err != nil {
 		d.err = err
+		d.errRemain = d.remain
 		d.discardAll()
 	}
 }
