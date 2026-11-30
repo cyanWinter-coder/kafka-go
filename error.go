@@ -674,6 +674,46 @@ func makeError(code int16, message string) error {
 	return fmt.Errorf("%w: %s", Error(code), message)
 }
 
+// IdempotentProducerError is returned by an idempotence-enabled Writer when a
+// batch cannot be produced without risking a duplicate or a sequence gap. This
+// is the case when the producer identity cannot be established, when the
+// broker rejects the producer epoch, or when the epoch had to be advanced while
+// a batch was waiting to be written. The batch is failed deterministically and
+// must not be retried with the same identity.
+type IdempotentProducerError struct {
+	Cause error
+}
+
+func (e *IdempotentProducerError) Error() string {
+	return fmt.Sprintf("kafka: idempotent producer cannot deliver batch: %v", e.Cause)
+}
+
+func (e *IdempotentProducerError) Unwrap() error { return e.Cause }
+
+// errProducerEpochAdvanced is the cause reported when a batch was sequenced
+// under a producer epoch that has since been advanced. The batch's base
+// sequence is no longer valid for the current epoch.
+var errProducerEpochAdvanced = errors.New("producer epoch advanced before the batch was written")
+
+// isFatalProducerError reports whether err is an ordering error that cannot be
+// fixed by resending the same batch with its original identity. On such an
+// error the writer fails the batch and advances its epoch.
+func isFatalProducerError(err error) bool {
+	return errors.Is(err, OutOfOrderSequenceNumber) ||
+		errors.Is(err, InvalidProducerEpoch) ||
+		errors.Is(err, InvalidProducerIDMapping) ||
+		errors.Is(err, UnknownProducerId) ||
+		errors.Is(err, ProducerFenced)
+}
+
+// isDuplicateProducerError reports whether err says the batch was already
+// appended by a previous attempt. An idempotent producer treats it as a
+// success: the records are stored exactly once and the broker returns the base
+// offset of the original batch.
+func isDuplicateProducerError(err error) bool {
+	return errors.Is(err, DuplicateSequenceNumber)
+}
+
 // WriteError is returned by kafka.(*Writer).WriteMessages when the writer is
 // not configured to write messages asynchronously. WriteError values contain
 // a list of errors where each entry matches the position of a message in the

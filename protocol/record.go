@@ -110,6 +110,26 @@ type RecordSet struct {
 	// that compose the stream, it may use type assertions to access the
 	// underlying types of each batch.
 	Records RecordReader
+
+	// Producer is the identity and first sequence number written to a v2
+	// record batch. It is only used when writing, and only the v2 format can
+	// carry it. When nil, the batch is written without an idempotent
+	// producer (id, epoch and base sequence are all -1).
+	//
+	// Programs that enable idempotent delivery are responsible for keeping
+	// these values stable across retries of the same records: the broker uses
+	// them to discard a batch it already appended, and to reject a batch that
+	// skips a sequence number.
+	Producer *BatchProducer
+}
+
+// BatchProducer is the producer identity and first sequence number of a v2
+// record batch. The broker uses the identity to recognize a retried batch and
+// the base sequence to detect gaps in a partition's record stream.
+type BatchProducer struct {
+	ProducerID    int64
+	ProducerEpoch int16
+	BaseSequence  int32
 }
 
 // bufferedReader is an interface implemented by types like bufio.Reader, which

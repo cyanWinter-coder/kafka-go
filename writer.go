@@ -200,11 +200,34 @@ type Writer struct {
 	// AllowAutoTopicCreation notifies writer to create topic if missing.
 	AllowAutoTopicCreation bool
 
+	// EnableIdempotence makes the writer use the Kafka idempotent producer
+	// protocol. Each record batch is sent with a producer id, epoch and base
+	// sequence, and a batch that must be retried is sent again with the exact
+	// same identity and sequence numbers. The broker then discards a batch it
+	// has already appended, so a retry after a lost acknowledgement cannot
+	// create duplicates.
+	//
+	// Idempotent delivery requires the v2 record format (Kafka 0.11 or
+	// later) and an acknowledgement level of RequireAll or RequireOne. When
+	// this field is enabled with RequireNone, WriteMessages fails before
+	// producing anything. If the producer identity cannot be (re)established
+	// or a batch can no longer be retried safely, the batch fails with a
+	// deterministic error and the epoch is advanced before any later batch is
+	// written, so the broker never sees a sequence gap attributed to the old
+	// epoch.
+	//
+	// Defaults to false, in which case the writer behaves exactly as before.
+	EnableIdempotence bool
+
 	// Manages the current set of partition-topic writers.
 	group   sync.WaitGroup
 	mutex   sync.Mutex
 	closed  bool
 	writers map[topicPartition]*partitionWriter
+
+	// idempotent tracks the producer identity shared by all partitions of
+	// this writer. It is only used when EnableIdempotence is set.
+	idempotent writerIdempotence
 
 	// writer stats are all made of atomic values, no need for synchronization.
 	// Use a pointer to ensure 64-bit alignment of the values. The once value is
@@ -552,6 +575,11 @@ func (w *Writer) spawn(f func()) {
 // returning. Calling Close also prevents new writes from being submitted to
 // the writer, further calls to WriteMessages and the like will fail with
 // io.ErrClosedPipe.
+//
+// Every record that was queued before Close is completed exactly once: it is
+// either produced, or its batch fails with a deterministic error. Callers
+// waiting in WriteMessages and the Completion handler each observe at most one
+// result per batch.
 func (w *Writer) Close() error {
 	w.mutex.Lock()
 	// Marking the writer as closed here causes future calls to WriteMessages to
@@ -565,6 +593,12 @@ func (w *Writer) Close() error {
 		writer.close()
 	}
 
+	// Keep the writers until all batches are accounted for; they are removed
+	// after the wait below so failUnstartedBatches can still see them.
+	stopped := make([]*partitionWriter, 0, len(w.writers))
+	for _, writer := range w.writers {
+		stopped = append(stopped, writer)
+	}
 	for partition := range w.writers {
 		delete(w.writers, partition)
 	}
@@ -572,10 +606,63 @@ func (w *Writer) Close() error {
 	w.mutex.Unlock()
 	w.group.Wait()
 
+	// Any batch that was never picked up by a partition writer goroutine (for
+	// example because the queue was closed before it could be written) is
+	// failed here so its caller and Completion handler observe a result.
+	for _, writer := range stopped {
+		for _, batch := range writer.outstanding() {
+			w.finalizeBatch(batch, errWriterClosed)
+		}
+	}
+
 	if w.transport != nil {
 		w.transport.CloseIdleConnections()
 	}
 
+	return nil
+}
+
+// Flush waits until all messages buffered at the time of the call have been
+// written, or until the context is canceled. Unlike Close it does not prevent
+// later writes; messages added after the call may or may not be included.
+//
+// If the context is canceled before a queued batch was picked up for writing,
+// Flush fails that batch with the context's error so the caller and the
+// Completion handler observe a deterministic result instead of the records
+// being written after Flush returned. A batch already being produced may still
+// reach kafka; when the context is canceled while waiting on it, Flush returns
+// the context error and leaves that batch alone.
+func (w *Writer) Flush(ctx context.Context) error {
+	w.mutex.Lock()
+	writers := make([]*partitionWriter, 0, len(w.writers))
+	for _, writer := range w.writers {
+		writers = append(writers, writer)
+	}
+	w.mutex.Unlock()
+
+	for _, writer := range writers {
+		writer.flushCurrent()
+	}
+
+	var pending []*writeBatch
+	for _, writer := range writers {
+		pending = append(pending, writer.outstanding()...)
+	}
+
+	for _, batch := range pending {
+		select {
+		case <-batch.done:
+		case <-ctx.Done():
+			// Fail whatever is still waiting in the queue; a batch that is
+			// already being produced is left to finish on its own.
+			for _, writer := range writers {
+				for _, queued := range writer.failQueued(ctx.Err()) {
+					_ = queued
+				}
+			}
+			return ctx.Err()
+		}
+	}
 	return nil
 }
 
@@ -618,6 +705,23 @@ func (w *Writer) WriteMessages(ctx context.Context, msgs ...Message) error {
 
 	if len(msgs) == 0 {
 		return nil
+	}
+
+	if w.EnableIdempotence {
+		// Idempotent delivery is only meaningful when the broker acks the
+		// write; with RequireNone the writer cannot learn whether a batch was
+		// appended, so it can neither retry it safely nor report a
+		// deterministic result. Refuse the configuration instead of silently
+		// falling back to a non-idempotent delivery.
+		if w.RequiredAcks == RequireNone {
+			return errors.New("kafka.(*Writer).WriteMessages: idempotent delivery requires RequiredAcks to be RequireAll or RequireOne")
+		}
+
+		// Establish the producer identity before the first batch is
+		// enqueued, so every batch of this call carries the same epoch.
+		if _, err := w.producerIdentity(ctx); err != nil {
+			return err
+		}
 	}
 
 	balancer := w.balancer()
@@ -724,7 +828,7 @@ func (w *Writer) batchMessages(messages []Message, assignments map[topicPartitio
 	return batches
 }
 
-func (w *Writer) produce(key topicPartition, batch *writeBatch) (*ProduceResponse, error) {
+func (w *Writer) produce(key topicPartition, batch *writeBatch, producer *BatchProducer) (*ProduceResponse, error) {
 	timeout := w.writeTimeout()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -738,6 +842,7 @@ func (w *Writer) produce(key topicPartition, batch *writeBatch) (*ProduceRespons
 		Records: &writerRecords{
 			msgs: batch.msgs,
 		},
+		Producer: producer,
 	})
 }
 
@@ -868,6 +973,231 @@ func (w *Writer) stats() *writerStats {
 	return w.writerStats
 }
 
+// writerIdempotence holds the producer identity shared by all the partitions
+// of an idempotence-enabled Writer.
+//
+// Its fields are guarded by the Writer's mutex. Keeping the identity on the
+// writer (and not on each partition) means that a single InitProducerId
+// establishes the epoch and every partition stamps the same epoch on its
+// batches.
+type writerIdempotence struct {
+	// established reports whether pid and epoch hold a valid identity. It is
+	// guarded by the writer mutex, because establishing the identity is a
+	// blocking network call that must happen at most once at a time.
+	established bool
+
+	// identity is the atomically published producer identity. Batches are
+	// stamped from it while holding only the partition writer's mutex, so the
+	// produce path never blocks on, or deadlocks with, the writer mutex.
+	identity atomic.Value // idempotentIdentity
+
+	// pending counts the partition writers currently writing a batch, and cond
+	// is broadcast whenever pending reaches zero. The epoch cannot be
+	// advanced while pending is non-zero, so a batch that is retried is always
+	// sent with the epoch it was first sent with.
+	pending int
+	cond    *sync.Cond
+}
+
+// idempotentIdentity is an immutable snapshot of the producer identity and
+// the generation it belongs to. The generation increases every time the epoch
+// advances; a batch stamped with an older generation was never sent and its
+// base sequence does not belong to the current epoch, so it must be failed
+// instead of written.
+type idempotentIdentity struct {
+	pid        int64
+	epoch      int16
+	generation uint64
+}
+
+// producerIdentity returns the current producer identity, establishing it with
+// an InitProducerId request when this is the first idempotent write.
+//
+// The identity is established while holding the writer mutex, so the first
+// batch of a session cannot be enqueued before the producer id is known.
+// A failed initialization is not cached: the next call retries.
+func (w *Writer) producerIdentity(ctx context.Context) (BatchProducer, error) {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	return w.ensureIdentityLocked(ctx)
+}
+
+// ensureIdentityLocked returns the current identity, initializing it if
+// needed. The caller must hold w.mutex.
+func (w *Writer) ensureIdentityLocked(ctx context.Context) (BatchProducer, error) {
+	id := &w.idempotent
+	if !id.established {
+		pid, epoch, err := w.initProducerID(ctx)
+		if err != nil {
+			return BatchProducer{}, &IdempotentProducerError{Cause: err}
+		}
+		id.established = true
+		id.publish(pid, epoch)
+	}
+	ident := id.snapshot()
+	return BatchProducer{ProducerID: ident.pid, ProducerEpoch: ident.epoch, BaseSequence: -1}, nil
+}
+
+// publish atomically stores a new producer identity and advances the
+// generation. The caller must hold w.mutex.
+func (id *writerIdempotence) publish(pid int64, epoch int16) {
+	generation := uint64(1)
+	if prev, ok := id.identity.Load().(idempotentIdentity); ok {
+		generation = prev.generation + 1
+	}
+	id.identity.Store(idempotentIdentity{pid: pid, epoch: epoch, generation: generation})
+}
+
+// snapshot returns the current identity. It is safe to call without holding
+// w.mutex.
+func (id *writerIdempotence) snapshot() idempotentIdentity {
+	v, _ := id.identity.Load().(idempotentIdentity)
+	return v
+}
+
+// identitySnapshot returns the producer id and epoch a batch should be stamped
+// with, and the generation they belong to.
+func (w *Writer) identitySnapshot() (int64, int16, uint64) {
+	ident := w.idempotent.snapshot()
+	return ident.pid, ident.epoch, ident.generation
+}
+
+// initProducerID requests a new producer identity from the broker. An empty
+// transactional id asks for an idempotent, non-transactional producer, which
+// may be served by any broker.
+func (w *Writer) initProducerID(ctx context.Context) (int64, int16, error) {
+	res, err := w.client(w.writeTimeout()).InitProducerID(ctx, &InitProducerIDRequest{
+		ProducerID:    -1,
+		ProducerEpoch: -1,
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	if res.Error != nil {
+		return 0, 0, res.Error
+	}
+	if res.Producer == nil {
+		return 0, 0, errors.New("kafka.(*Writer): InitProducerId returned no producer identity")
+	}
+	return int64(res.Producer.ProducerID), int16(res.Producer.ProducerEpoch), nil
+}
+
+// beginIdempotentBatch takes a reference on the producer epoch for the
+// duration of a produce and returns the identity to send with it, plus a
+// release function to call when the produce is over.
+//
+// The batch keeps the identity and base sequence it got when it was queued,
+// so every retry resends exactly the same values. If the epoch was advanced
+// before this batch started (a previous batch hit a fatal producer error and
+// was failed), the batch's sequence belongs to the old epoch and cannot be
+// sent; beginIdempotentBatch then returns an IdempotentProducerError and the
+// caller fails the batch deterministically instead of producing a gap.
+func (ptw *partitionWriter) beginIdempotentBatch(batch *writeBatch) (*BatchProducer, func(), error) {
+	w := ptw.w
+	ident := w.idempotent.snapshot()
+	if !w.idempotent.established {
+		return nil, nil, &IdempotentProducerError{Cause: errors.New("kafka.(*Writer): idempotent producer identity is not established")}
+	}
+	if batch.pseq == nil || batch.pseqGeneration != ident.generation {
+		// The epoch advanced after this batch was queued; its base sequence
+		// belongs to the old epoch and cannot be sent without a gap.
+		return nil, nil, &IdempotentProducerError{Cause: errProducerEpochAdvanced}
+	}
+
+	w.mutex.Lock()
+	id := &w.idempotent
+	// Re-check under the mutex: an epoch advance may have begun between the
+	// snapshot and acquiring the lock, in which case this batch is stale.
+	if batch.pseq.ProducerEpoch != id.snapshot().epoch {
+		w.mutex.Unlock()
+		return nil, nil, &IdempotentProducerError{Cause: errProducerEpochAdvanced}
+	}
+	id.pending++
+	p := *batch.pseq
+	done := func() {
+		w.mutex.Lock()
+		id.pending--
+		if id.pending == 0 && id.cond != nil {
+			id.cond.Broadcast()
+		}
+		w.mutex.Unlock()
+	}
+	w.mutex.Unlock()
+	return &p, done, nil
+}
+
+// advanceEpoch waits for the in-flight produces on the writer to finish, then
+// moves to the next producer epoch with InitProducerId so that later batches
+// use a fresh sequence space. Batches already queued under the previous epoch
+// are failed by beginIdempotentBatch when their turn comes.
+//
+// It must not be called while holding w.mutex or ptw.mutex.
+func (w *Writer) advanceEpoch() error {
+	w.mutex.Lock()
+	id := &w.idempotent
+	if id.cond == nil {
+		id.cond = sync.NewCond(&w.mutex)
+	}
+	for id.pending > 0 {
+		id.cond.Wait()
+	}
+	// Everything that was flying with the old epoch has finished; request the
+	// next epoch for the same producer id.
+	current := id.snapshot()
+	pid, epoch := current.pid, current.epoch
+	w.mutex.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), w.writeTimeout())
+	defer cancel()
+	res, err := w.client(w.writeTimeout()).InitProducerID(ctx, &InitProducerIDRequest{
+		ProducerID:    int(pid),
+		ProducerEpoch: int(epoch),
+	})
+	if err != nil {
+		return err
+	}
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.Producer == nil {
+		return errors.New("kafka.(*Writer): InitProducerId returned no producer identity")
+	}
+
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	// Another goroutine may have advanced the epoch first; keep the newer
+	// identity in that case.
+	latest := id.snapshot()
+	newEpoch := int16(res.Producer.ProducerEpoch)
+	if !latest.valid() || int64(res.Producer.ProducerID) == latest.pid && newEpoch > latest.epoch {
+		id.publish(int64(res.Producer.ProducerID), newEpoch)
+	}
+	return nil
+}
+
+// valid reports whether the snapshot holds an established identity.
+func (i idempotentIdentity) valid() bool { return i.generation != 0 }
+
+// finalizeBatch delivers the result of a batch exactly once: it completes every
+// waiter and calls the Completion handler. It returns false, without calling
+// Completion again, if the batch had already been completed by a concurrent
+// close or flush.
+func (w *Writer) finalizeBatch(batch *writeBatch, err error) bool {
+	first := false
+	batch.once.Do(func() {
+		batch.err = err
+		close(batch.done)
+		first = true
+	})
+	if !first {
+		return false
+	}
+	if w.Completion != nil {
+		w.Completion(batch.msgs, err)
+	}
+	return true
+}
+
 // Stats returns a snapshot of the writer stats since the last time the method
 // was called, or since the writer was created if it is called for the first
 // time.
@@ -972,6 +1302,17 @@ func (b *batchQueue) Close() {
 	b.closed = true
 }
 
+// drain removes and returns every batch still waiting in the queue. It is used
+// to complete them deterministically when the queue is closed.
+func (b *batchQueue) drain() []*writeBatch {
+	b.cond.L.Lock()
+	defer b.cond.L.Unlock()
+
+	batches := b.queue
+	b.queue = nil
+	return batches
+}
+
 func newBatchQueue(initialSize int) batchQueue {
 	bq := batchQueue{
 		queue: make([]*writeBatch, 0, initialSize),
@@ -992,6 +1333,21 @@ type partitionWriter struct {
 
 	mutex     sync.Mutex
 	currBatch *writeBatch
+
+	// seqEnd is the next idempotent producer sequence number to assign on this
+	// partition. It is advanced when batches are handed to the write queue,
+	// so a retried batch always resends the sequence it was first sent with.
+	// Guarded by mutex; only used when the writer has idempotence enabled.
+	seqEnd int32
+
+	// seqGeneration is the producer generation seqEnd belongs to. When the
+	// epoch advances, seqEnd restarts at zero for the new sequence space.
+	seqGeneration uint64
+
+	// queued holds the batches that were handed to the queue and not yet
+	// completed. Guarded by queue.mutex so Close and Flush can inspect it
+	// without racing with the write goroutine.
+	queued map[*writeBatch]struct{}
 
 	// reference to the writer that owns this batch. Used for the produce logic
 	// as well as stat tracking
@@ -1043,15 +1399,13 @@ func (ptw *partitionWriter) writeMessages(msgs []Message, indexes []int32) map[*
 			ptw.currBatch = batch
 		}
 		if !batch.add(msgs[i], batchSize, batchBytes) {
-			batch.trigger()
-			ptw.queue.Put(batch)
+			ptw.enqueue(batch)
 			ptw.currBatch = nil
 			goto assignMessage
 		}
 
 		if batch.full(batchSize, batchBytes) {
-			batch.trigger()
-			ptw.queue.Put(batch)
+			ptw.enqueue(batch)
 			ptw.currBatch = nil
 		}
 
@@ -1059,7 +1413,21 @@ func (ptw *partitionWriter) writeMessages(msgs []Message, indexes []int32) map[*
 			batches[batch] = append(batches[batch], i)
 		}
 	}
+
 	return batches
+}
+
+// stampIdentity records the producer identity and base sequence a queued batch
+// must be sent with. It is called exactly when the batch is handed to the
+// write queue, and at most once per batch, so the identity can never change
+// under a retry or after an epoch bump.
+func (ptw *partitionWriter) stampIdentity(batch *writeBatch) {
+	if !ptw.w.EnableIdempotence {
+		return
+	}
+	pid, epoch, generation := ptw.w.identitySnapshot()
+	batch.pseq = &BatchProducer{ProducerID: pid, ProducerEpoch: epoch, BaseSequence: batch.baseSequence}
+	batch.pseqGeneration = generation
 }
 
 // ptw.w can be accessed here because this is called with the lock ptw.mutex already held.
@@ -1084,7 +1452,7 @@ func (ptw *partitionWriter) awaitBatch(batch *writeBatch) {
 		// pw.currBatch != batch so we just move on.
 		// Otherwise, we detach the batch from the ptWriter and enqueue it for writing.
 		if ptw.currBatch == batch {
-			ptw.queue.Put(batch)
+			ptw.enqueue(batch)
 			ptw.currBatch = nil
 		}
 		ptw.mutex.Unlock()
@@ -1104,9 +1472,39 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 	stats.batchSize.observe(int64(len(batch.msgs)))
 	stats.batchSizeBytes.observe(batch.bytes)
 
+	// The result of this batch is delivered exactly once: to the in-flight
+	// WriteMessages (through complete) and to the Completion handler. Both are
+	// skipped if the batch was already completed elsewhere, e.g. when a close
+	// or flush timeout finalized it.
+	if batch.isCompleted() {
+		return
+	}
+
 	var res *ProduceResponse
 	var err error
 	key := ptw.meta
+
+	// A batch sent with an idempotent producer keeps its identity and base
+	// sequence across every attempt. beginIdempotentBatch freezes the epoch
+	// for the duration of the produces below and rejects the batch if the
+	// epoch moved on while it was queued, so a retry can never be confused
+	// with a later batch.
+	var producer *BatchProducer
+	var endIdempotent func()
+	if ptw.w.EnableIdempotence {
+		var producerErr error
+		producer, endIdempotent, producerErr = ptw.beginIdempotentBatch(batch)
+		if producerErr != nil {
+			ptw.w.finalizeBatch(batch, producerErr)
+			return
+		}
+		defer func() {
+			if endIdempotent != nil {
+				endIdempotent()
+			}
+		}()
+	}
+
 	for attempt, maxAttempts := 0, ptw.w.maxAttempts(); attempt < maxAttempts; attempt++ {
 		if attempt != 0 {
 			stats.retries.observe(1)
@@ -1132,7 +1530,7 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 		})
 
 		start := time.Now()
-		res, err = ptw.w.produce(key, batch)
+		res, err = ptw.w.produce(key, batch, producer)
 
 		stats.writes.observe(1)
 		stats.messages.observe(int64(len(batch.msgs)))
@@ -1149,6 +1547,14 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 			stats.waitTime.observe(int64(res.Throttle))
 		}
 
+		if ptw.w.EnableIdempotence && isDuplicateProducerError(err) {
+			// A previous attempt appended this exact batch; the broker
+			// rejected the duplicate sequence number of the resend. The
+			// records are stored exactly once, so report success (the
+			// response carries the original base offset).
+			err = nil
+		}
+
 		if err == nil {
 			break
 		}
@@ -1159,6 +1565,31 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 			log.Printf("error writing messages to %s (partition %d, attempt %d): %s", key.topic, key.partition, attempt, err)
 		})
 
+		// A resend is only safe when the broker still considers this
+		// producer epoch valid and the error is retriable. If the epoch was
+		// fenced or the producer identity is no longer known, retrying the
+		// same sequence with the same epoch would either be rejected forever
+		// or, worse, be applied after a newer producer took over. In that
+		// case the batch fails deterministically and the epoch is advanced
+		// so later batches never reuse a sequence that the broker attributes
+		// to the old identity.
+		if ptw.w.EnableIdempotence && isFatalProducerError(err) {
+			// The producer epoch can no longer be used. Release this batch's
+			// reference first (advanceEpoch waits for all references to be
+			// released) and advance the epoch so later batches start from a
+			// fresh sequence space. This batch keeps the broker error and is
+			// not retried.
+			if endIdempotent != nil {
+				endIdempotent()
+				endIdempotent = nil
+			}
+			if advanceErr := ptw.w.advanceEpoch(); advanceErr != nil {
+				ptw.w.withErrorLogger(func(log Logger) {
+					log.Printf("failed to advance producer epoch after error writing to %s (partition %d): %s", key.topic, key.partition, advanceErr)
+				})
+			}
+			break
+		}
 		if !isTemporary(err) && !isTransientNetworkError(err) {
 			break
 		}
@@ -1177,25 +1608,113 @@ func (ptw *partitionWriter) writeBatch(batch *writeBatch) {
 		}
 	}
 
-	if ptw.w.Completion != nil {
-		ptw.w.Completion(batch.msgs, err)
-	}
-
-	batch.complete(err)
+	// finalize reports the outcome to the Completion handler and to every
+	// waiter. It returns false if the batch had already been completed (for
+	// example by a concurrent close), in which case nothing is delivered a
+	// second time.
+	ptw.w.finalizeBatch(batch, err)
 }
 
 func (ptw *partitionWriter) close() {
 	ptw.mutex.Lock()
-	defer ptw.mutex.Unlock()
-
 	if ptw.currBatch != nil {
 		batch := ptw.currBatch
-		ptw.queue.Put(batch)
 		ptw.currBatch = nil
-		batch.trigger()
+		ptw.enqueue(batch)
 	}
-
 	ptw.queue.Close()
+	// Anything still queued will never be picked up now that the queue is
+	// closed; fail it so the callers do not wait forever.
+	pending := ptw.queue.drain()
+	ptw.mutex.Unlock()
+
+	for _, batch := range pending {
+		ptw.w.finalizeBatch(batch, errWriterClosed)
+	}
+}
+
+// flushCurrent hands the current partial batch to the write queue so a caller
+// of Writer.Flush can wait for it.
+func (ptw *partitionWriter) flushCurrent() {
+	ptw.mutex.Lock()
+	if ptw.currBatch != nil {
+		batch := ptw.currBatch
+		ptw.currBatch = nil
+		ptw.enqueue(batch)
+	}
+	ptw.mutex.Unlock()
+}
+
+// failQueued completes every batch still waiting in the queue with err and
+// returns them. Batches that were already taken by the write goroutine are not
+// affected. It is used when Flush is canceled so queued records fail instead
+// of being written after Flush returned.
+func (ptw *partitionWriter) failQueued(err error) []*writeBatch {
+	batches := ptw.queue.drain()
+	for _, batch := range batches {
+		ptw.w.finalizeBatch(batch, err)
+	}
+	return batches
+}
+
+// enqueue hands a batch to the write queue and records it as outstanding. The
+// caller must hold ptw.mutex.
+//
+// With idempotence enabled this is also the moment the batch's base sequence
+// and producer identity are fixed: from here on, every attempt to write the
+// batch resends exactly these values. The sequence is assigned here rather
+// than when the batch was created so that a partial batch kept open across
+// writeMessages calls does not consume sequence numbers before it is actually
+// sent; this is what keeps the sequence stream contiguous.
+func (ptw *partitionWriter) enqueue(batch *writeBatch) {
+	if ptw.w.EnableIdempotence {
+		_, _, generation := ptw.w.identitySnapshot()
+		if generation != ptw.seqGeneration {
+			// The producer epoch advanced, so the sequence space starts over.
+			// Batches still queued from the previous generation are failed
+			// when they reach the front of the queue.
+			ptw.seqEnd = 0
+			ptw.seqGeneration = generation
+		}
+		batch.baseSequence = ptw.seqEnd
+		ptw.seqEnd += int32(len(batch.msgs))
+		ptw.stampIdentity(batch)
+	}
+	batch.trigger()
+	if ptw.queue.Put(batch) {
+		batch.queued = true
+		ptw.trackLocked(batch)
+	} else {
+		// The queue is closed; the batch will never be written.
+		batch.queued = true
+		ptw.w.finalizeBatch(batch, errWriterClosed)
+	}
+}
+
+// trackLocked records a batch as outstanding. The caller must hold the queue
+// mutex.
+func (ptw *partitionWriter) trackLocked(batch *writeBatch) {
+	if ptw.queued == nil {
+		ptw.queued = make(map[*writeBatch]struct{})
+	}
+	ptw.queued[batch] = struct{}{}
+}
+
+// outstanding returns the batches recorded as outstanding that have not been
+// completed yet.
+func (ptw *partitionWriter) outstanding() []*writeBatch {
+	ptw.queue.cond.L.Lock()
+	defer ptw.queue.cond.L.Unlock()
+
+	batches := make([]*writeBatch, 0, len(ptw.queued))
+	for batch := range ptw.queued {
+		if batch.isCompleted() {
+			delete(ptw.queued, batch)
+			continue
+		}
+		batches = append(batches, batch)
+	}
+	return batches
 }
 
 type writeBatch struct {
@@ -1206,7 +1725,31 @@ type writeBatch struct {
 	ready chan struct{}
 	done  chan struct{}
 	timer *time.Timer
-	err   error // result of the batch completion
+
+	// err and once guard the single completion of the batch. A batch is
+	// completed at most once, whichever of the produce loop, Close, or a
+	// flush timeout gets there first; every caller observes the same result.
+	err  error
+	once sync.Once
+
+	// pseq is the idempotent producer identity and base sequence stamped on
+	// every attempt to write this batch. It is nil when the writer does not
+	// use idempotent delivery. Once set it never changes, so a retry can never
+	// look like a different batch to the broker.
+	pseq *BatchProducer
+
+	// baseSequence is the idempotent producer base sequence assigned to this
+	// batch when it was queued. It only has a meaning when EnableIdempotence
+	// is set.
+	baseSequence int32
+
+	// queued is set once the batch was handed to the write queue.
+	queued bool
+
+	// pseqGeneration is the writer epoch generation pseq was created under.
+	// A batch whose generation is stale is failed instead of written, because
+	// its base sequence does not belong to the current epoch.
+	pseqGeneration uint64
 }
 
 func newWriteBatch(now time.Time, timeout time.Duration) *writeBatch {
@@ -1243,9 +1786,18 @@ func (b *writeBatch) trigger() {
 	close(b.ready)
 }
 
-func (b *writeBatch) complete(err error) {
-	b.err = err
-	close(b.done)
+// errWriterClosed is the deterministic error reported for records that were
+// queued but can no longer be written because the writer was closed.
+var errWriterClosed = errors.New("kafka: writer closed before the batch was written")
+
+// isCompleted reports whether the batch already has a final result.
+func (b *writeBatch) isCompleted() bool {
+	select {
+	case <-b.done:
+		return true
+	default:
+		return false
+	}
 }
 
 type writerRecords struct {
