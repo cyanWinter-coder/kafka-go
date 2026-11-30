@@ -620,6 +620,19 @@ if err != nil {
 }
 ```
 
+A SCRAM mechanism value is safe to share between connections and concurrent
+goroutines. Each authentication attempt is bound to the connection that
+starts it: it begins with the SASL mechanism handshake and uses a freshly
+generated random client nonce, so a reconnect never resumes or replays a
+previous exchange. No request is sent on a connection until its
+authentication has completed successfully. Failures are reported as distinct
+errors: an unsupported mechanism yields `kafka.UnsupportedSASLMechanism`, a
+broker which rejects the client's proof yields `kafka.SASLAuthenticationFailed`
+(wrapping `sasl.ErrAuthenticationFailed`), a server proof the client cannot
+verify wraps `sasl.ErrServerProofInvalid`, a malformed or downgraded challenge
+wraps `sasl.ErrInvalidChallenge`, and a canceled context returns the context's
+error. Error strings never include credentials, nonces, salts or proofs.
+
 ### Connection
 
 ```go

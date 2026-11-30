@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand"
 	"net"
 	"runtime/pprof"
@@ -1285,36 +1284,14 @@ func (c *conn) roundTrip(ctx context.Context, pc *protocol.Conn, req Request) (R
 // authenticateSASL performs all of the required requests to authenticate this
 // connection.  If any step fails, this function returns with an error.  A nil
 // error indicates successful authentication.
+//
+// Authentication is bound to this connection only and always starts with the
+// SASL handshake, so a reconnect negotiates the mechanism again and creates a
+// fresh state machine (with a fresh client nonce) instead of resuming a
+// previous attempt.  See authenticateSASLConnection for the error
+// classification contract.
 func authenticateSASL(ctx context.Context, pc *protocol.Conn, mechanism sasl.Mechanism) error {
-	if err := saslHandshakeRoundTrip(pc, mechanism.Name()); err != nil {
-		return err
-	}
-
-	sess, state, err := mechanism.Start(ctx)
-	if err != nil {
-		return err
-	}
-
-	for completed := false; !completed; {
-		challenge, err := saslAuthenticateRoundTrip(pc, state)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				// the broker may communicate a failed exchange by closing the
-				// connection (esp. in the case where we're passing opaque sasl
-				// data over the wire since there's no protocol info).
-				return SASLAuthenticationFailed
-			}
-
-			return err
-		}
-
-		completed, state, err = sess.Next(ctx, challenge)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return authenticateSASLConnection(ctx, mechanism, protocolSASLExchanger{conn: pc})
 }
 
 // saslHandshake sends the SASL handshake message.  This will determine whether

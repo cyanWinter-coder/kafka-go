@@ -1,15 +1,43 @@
 package sasl
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 type ctxKey struct{}
+
+// ErrAuthenticationFailed indicates that the server rejected the client's
+// credentials or could not verify the client's proof.  Mechanisms return
+// errors which wrap this value so that callers can distinguish an
+// authentication rejection from network or protocol failures.
+var ErrAuthenticationFailed = errors.New("authentication failed")
+
+// ErrServerProofInvalid indicates that the server's own proof could not be
+// verified by the client.  Unlike ErrAuthenticationFailed, which means the
+// server rejected the client, this means the client rejected the server:
+// either the server does not know the stored credentials, or the exchange was
+// tampered with.  Authentication must be aborted and the connection must not
+// be used.
+var ErrServerProofInvalid = errors.New("server proof verification failed")
+
+// ErrInvalidChallenge indicates that the server sent a challenge which the
+// mechanism could not parse or validate (for example a malformed message,
+// a nonce which does not extend the client nonce, or a downgrade attempt).
+// This is an authentication failure, not a network failure.
+var ErrInvalidChallenge = errors.New("invalid server challenge")
 
 // Mechanism implements the SASL state machine for a particular mode of
 // authentication.  It is used by the kafka.Dialer to perform the SASL
 // handshake.
 //
 // A Mechanism must be re-usable and safe for concurrent access by multiple
-// goroutines.
+// goroutines.  An authentication attempt is bound to a single connection:
+// the StateMachine returned by Start is only valid for the connection that
+// initiated it, and a reconnect must start over from mechanism negotiation
+// with a StateMachine created by a fresh call to Start.  Mechanisms must
+// therefore not carry any per-attempt state (such as a client nonce) across
+// calls to Start, and must produce a fresh random nonce for every attempt.
 type Mechanism interface {
 	// Name returns the identifier for this SASL mechanism.  This string will be
 	// passed to the SASL handshake request and much match one of the mechanisms
