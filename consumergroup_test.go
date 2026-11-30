@@ -684,3 +684,143 @@ func TestGenerationStartsFunctionAfterClosed(t *testing.T) {
 		}
 	}
 }
+
+func newTestGeneration(conn coordinator) *Generation {
+	return &Generation{
+		ID:       7,
+		GroupID:  "group-1",
+		MemberID: "member-1",
+		conn:     conn,
+		done:     make(chan struct{}),
+		joined:   make(chan struct{}),
+		log:      func(func(Logger)) {},
+		logError: func(func(Logger)) {},
+	}
+}
+
+func TestGenerationCommitOffsetsRejectedAfterClose(t *testing.T) {
+	var commits int
+	gen := newTestGeneration(mockCoordinator{
+		offsetCommitFunc: func(offsetCommitRequestV2) (offsetCommitResponseV2, error) {
+			commits++
+			return offsetCommitResponseV2{}, nil
+		},
+	})
+
+	gen.close()
+
+	err := gen.CommitOffsets(map[string]map[int]int64{"topic-1": {0: 42}})
+	if !errors.Is(err, ErrGenerationEnded) {
+		t.Fatalf("expected %v but got %v", ErrGenerationEnded, err)
+	}
+	if commits != 0 {
+		t.Fatalf("expected no commit to reach the coordinator, got %d", commits)
+	}
+}
+
+func TestGenerationCommitOffsetsStaleGeneration(t *testing.T) {
+	var commits int
+	gen := newTestGeneration(mockCoordinator{
+		offsetCommitFunc: func(offsetCommitRequestV2) (offsetCommitResponseV2, error) {
+			commits++
+			return offsetCommitResponseV2{}, IllegalGeneration
+		},
+	})
+
+	err := gen.CommitOffsets(map[string]map[int]int64{"topic-1": {0: 42}})
+	if !errors.Is(err, ErrGenerationEnded) {
+		t.Fatalf("expected %v but got %v", ErrGenerationEnded, err)
+	}
+
+	// the rejected commit must not have been recorded, so closing the
+	// generation must not issue a final commit for it.
+	gen.close()
+	if commits != 1 {
+		t.Fatalf("expected exactly 1 commit attempt, got %d", commits)
+	}
+}
+
+func TestGenerationFinalCommitOnClose(t *testing.T) {
+	var lock sync.Mutex
+	var requests []offsetCommitRequestV2
+	gen := newTestGeneration(mockCoordinator{
+		offsetCommitFunc: func(req offsetCommitRequestV2) (offsetCommitResponseV2, error) {
+			lock.Lock()
+			requests = append(requests, req)
+			lock.Unlock()
+			return offsetCommitResponseV2{}, nil
+		},
+	})
+
+	offsets := map[string]map[int]int64{"topic-1": {0: 42, 1: 43}}
+	if err := gen.CommitOffsets(offsets); err != nil {
+		t.Fatalf("unexpected commit error: %v", err)
+	}
+
+	gen.close()
+
+	lock.Lock()
+	defer lock.Unlock()
+	if len(requests) != 2 {
+		t.Fatalf("expected a final conditional commit on close, got %d commits", len(requests))
+	}
+	final := requests[1]
+	if final.GenerationID != gen.ID || final.MemberID != gen.MemberID || final.GroupID != gen.GroupID {
+		t.Fatalf("final commit used wrong epoch: generation=%d member=%s group=%s",
+			final.GenerationID, final.MemberID, final.GroupID)
+	}
+	if len(final.Topics) != 1 || final.Topics[0].Topic != "topic-1" || len(final.Topics[0].Partitions) != 2 {
+		t.Fatalf("final commit carried wrong offsets: %+v", final.Topics)
+	}
+}
+
+func TestGenerationFinalCommitToleratesStaleEpoch(t *testing.T) {
+	var commits int
+	gen := newTestGeneration(mockCoordinator{
+		offsetCommitFunc: func(offsetCommitRequestV2) (offsetCommitResponseV2, error) {
+			commits++
+			if commits == 1 {
+				return offsetCommitResponseV2{}, nil
+			}
+			// the coordinator has already moved to a new generation by the
+			// time the final commit arrives.
+			return offsetCommitResponseV2{}, RebalanceInProgress
+		},
+	})
+
+	if err := gen.CommitOffsets(map[string]map[int]int64{"topic-1": {0: 42}}); err != nil {
+		t.Fatalf("unexpected commit error: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		gen.close()
+		close(done)
+	}()
+
+	select {
+	case <-time.After(5 * time.Second):
+		t.Fatal("generation close stuck on rejected final commit")
+	case <-done:
+	}
+	if commits != 2 {
+		t.Fatalf("expected 2 commit attempts, got %d", commits)
+	}
+}
+
+func TestGenerationCloseWithoutCommits(t *testing.T) {
+	var commits int
+	gen := newTestGeneration(mockCoordinator{
+		offsetCommitFunc: func(offsetCommitRequestV2) (offsetCommitResponseV2, error) {
+			commits++
+			return offsetCommitResponseV2{}, nil
+		},
+	})
+
+	// a generation that never committed anything (e.g. single-member group
+	// shutting down cleanly) must not issue any commit on close.
+	gen.close()
+	if commits != 0 {
+		t.Fatalf("expected no commits, got %d", commits)
+	}
+}

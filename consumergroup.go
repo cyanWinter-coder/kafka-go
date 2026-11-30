@@ -334,6 +334,15 @@ type Generation struct {
 	routines int
 	joined   chan struct{}
 
+	// offsetsLock protects offsets, which records the most recent offsets
+	// that were successfully committed during this generation.  when the
+	// generation ends, these offsets are used for a final, conditional
+	// commit so that processed messages are not re-read by the next
+	// generation while uncommitted batches still resume from the last
+	// committed (safe) offset.
+	offsetsLock sync.Mutex
+	offsets     map[string]map[int]int64
+
 	retentionMillis int64
 	log             func(func(Logger))
 	logError        func(func(Logger))
@@ -341,7 +350,17 @@ type Generation struct {
 
 // close stops the generation and waits for all functions launched via Start to
 // terminate.
+//
+// Before the generation is torn down, close makes a final, best-effort
+// attempt to commit the offsets that were recorded by CommitOffsets.  The
+// commit is conditional on this generation's epoch still being valid: if the
+// coordinator has already moved on to a new generation, the commit is
+// rejected and the offsets are left untouched so the next generation resumes
+// from the last committed (safe) offset.  Failures of this final commit are
+// logged but never block the transition to the next generation.
 func (g *Generation) close() {
+	g.commitFinalOffsets()
+
 	g.lock.Lock()
 	if !g.closed {
 		close(g.done)
@@ -415,11 +434,67 @@ func (g *Generation) Start(fn func(ctx context.Context)) {
 // CommitOffsets commits the provided topic+partition+offset combos to the
 // consumer group coordinator.  This can be used to reset the consumer to
 // explicit offsets.
+//
+// The commit is bound to this generation's epoch: the generation ID and
+// member ID established by join/sync are sent with the request, so the
+// coordinator will reject the commit if a rebalance has already superseded
+// this generation.  Commits attempted after the generation has ended, or
+// rejected by the coordinator because the epoch is stale, return
+// ErrGenerationEnded and are guaranteed not to modify the group's committed
+// offsets.
 func (g *Generation) CommitOffsets(offsets map[string]map[int]int64) error {
 	if len(offsets) == 0 {
 		return nil
 	}
 
+	// refuse to issue commits for a generation that has already ended.  the
+	// coordinator would reject them anyway (or worse, apply them out of
+	// order with the next generation's progress), so fail fast instead.
+	g.lock.Lock()
+	closed := g.closed
+	g.lock.Unlock()
+	if closed {
+		return ErrGenerationEnded
+	}
+
+	err := g.commitOffsets(offsets)
+	if err != nil {
+		// a commit that the coordinator rejected because this generation's
+		// epoch is no longer current is reported as ErrGenerationEnded so
+		// callers can distinguish it from transient failures.  the offsets
+		// were not applied.
+		if isStaleGenerationError(err) {
+			return fmt.Errorf("offset commit rejected for generation %d of group %s (%v): %w",
+				g.ID, g.GroupID, err, ErrGenerationEnded)
+		}
+		return err
+	}
+
+	// record the committed offsets so that a final, conditional commit can
+	// be attempted when the generation ends.
+	g.offsetsLock.Lock()
+	if g.offsets == nil {
+		g.offsets = make(map[string]map[int]int64, len(offsets))
+	}
+	for topic, partitions := range offsets {
+		committed := g.offsets[topic]
+		if committed == nil {
+			committed = make(map[int]int64, len(partitions))
+			g.offsets[topic] = committed
+		}
+		for partition, offset := range partitions {
+			committed[partition] = offset
+		}
+	}
+	g.offsetsLock.Unlock()
+
+	return nil
+}
+
+// commitOffsets issues an offsetCommit request for this generation.  It is
+// the shared primitive used by CommitOffsets and by the final conditional
+// commit performed when the generation ends.
+func (g *Generation) commitOffsets(offsets map[string]map[int]int64) error {
 	topics := make([]offsetCommitRequestV2Topic, 0, len(offsets))
 	for topic, partitions := range offsets {
 		t := offsetCommitRequestV2Topic{Topic: topic}
@@ -456,6 +531,39 @@ func (g *Generation) CommitOffsets(offsets map[string]map[int]int64) error {
 	}
 
 	return err
+}
+
+// commitFinalOffsets makes a best-effort attempt to commit the most recently
+// recorded offsets before the generation is torn down.  It is conditional on
+// the generation's epoch still being valid: if the coordinator has already
+// started a new generation, the request is rejected and the previously
+// committed offsets remain the safe restart point for the next assignment.
+// All errors are swallowed (stale-epoch rejections silently, others with a
+// log line) so that a failing or slow coordinator cannot wedge the group in
+// a rebalance loop.
+func (g *Generation) commitFinalOffsets() {
+	g.offsetsLock.Lock()
+	offsets := g.offsets
+	g.offsets = nil
+	g.offsetsLock.Unlock()
+
+	if len(offsets) == 0 {
+		return
+	}
+
+	if err := g.commitOffsets(offsets); err != nil && !isStaleGenerationError(err) {
+		g.logError(func(l Logger) {
+			l.Printf("final offset commit for generation %d of group %s failed: %v", g.ID, g.GroupID, err)
+		})
+	}
+}
+
+// isStaleGenerationError reports whether err indicates that the coordinator
+// rejected a request because the generation's epoch is no longer current.
+func isStaleGenerationError(err error) bool {
+	return errors.Is(err, IllegalGeneration) ||
+		errors.Is(err, RebalanceInProgress) ||
+		errors.Is(err, UnknownMemberId)
 }
 
 // heartbeatLoop checks in with the consumer group coordinator at the provided
