@@ -63,6 +63,16 @@ type Reader struct {
 	// communication channels between the parent reader and its subreaders
 	msgs chan readerMessage
 
+	// budget bounds the total number of messages that may be in flight across
+	// all partition readers at any point in time. The channel is filled with
+	// QueueCapacity tokens at construction. A partition reader has to
+	// reserve a token before issuing a fetch request; when the budget is
+	// exhausted the reader pauses fetching instead of buffering more data,
+	// while messages that have already been delivered to msgs remain
+	// available to FetchMessage. Tokens are returned once the corresponding
+	// messages (or errors) have been consumed from msgs.
+	budget chan struct{}
+
 	// mutable fields of the reader (synchronized on the mutex)
 	mutex   sync.Mutex
 	join    sync.WaitGroup
@@ -698,9 +708,18 @@ func NewReader(config ReaderConfig) *Reader {
 	}
 
 	stctx, stop := context.WithCancel(context.Background())
+	// budget is prefilled with QueueCapacity tokens; every token represents a
+	// message that a partition reader is allowed to hold before it has been
+	// consumed from r.msgs.
+	budget := make(chan struct{}, config.QueueCapacity)
+	for i := 0; i < config.QueueCapacity; i++ {
+		budget <- struct{}{}
+	}
+
 	r := &Reader{
 		config:  config,
 		msgs:    make(chan readerMessage, config.QueueCapacity),
+		budget:  budget,
 		cancel:  func() {},
 		commits: make(chan commitRequest, config.QueueCapacity),
 		stop:    stop,
@@ -838,6 +857,13 @@ func (r *Reader) FetchMessage(ctx context.Context) (Message, error) {
 			}
 
 			if m.version >= version {
+				// A delivered message occupies a prefetch token; return it now
+				// that the message is handed to the caller. Error placeholders
+				// never reserved a token, so they release nothing.
+				if m.holdsBudget {
+					r.releaseBudget()
+				}
+
 				r.mutex.Lock()
 
 				switch {
@@ -858,6 +884,13 @@ func (r *Reader) FetchMessage(ctx context.Context) (Message, error) {
 				}
 
 				return m.message, m.error
+			}
+
+			// The message belonged to an older generation of partition
+			// readers; its budget token still has to be returned so the
+			// accounting stays balanced.
+			if m.holdsBudget {
+				r.releaseBudget()
 			}
 		}
 	}
@@ -1112,7 +1145,7 @@ func (r *Reader) Stats() ReaderStats {
 		MinBytes:      int64(r.config.MinBytes),
 		MaxBytes:      int64(r.config.MaxBytes),
 		MaxWait:       r.config.MaxWait,
-		QueueLength:   int64(len(r.msgs)),
+		QueueLength:   r.queueLength(),
 		QueueCapacity: int64(cap(r.msgs)),
 		ClientID:      r.config.Dialer.ClientID,
 		Topic:         r.config.Topic,
@@ -1178,6 +1211,44 @@ func (r *Reader) readLag(ctx context.Context) {
 	}
 }
 
+// queueLength reports the number of messages currently held by the partition
+// readers and the internal delivery queue, i.e. fetched but not yet consumed
+// through FetchMessage.
+func (r *Reader) queueLength() int64 {
+	return int64(cap(r.budget) - len(r.budget))
+}
+
+// reserveBudget blocks until a prefetch token becomes available, the reader is
+// closed, or the given context is canceled. It returns false when no token was
+// acquired, in which case the caller must not start a new fetch.
+func (r *Reader) reserveBudget(ctx context.Context) bool {
+	select {
+	case <-r.budget:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-r.stctx.Done():
+		// Once the Reader is closed no new fetch may be started, even if the
+		// per-generation context were still alive.
+		return false
+	}
+}
+
+// releaseBudget returns a prefetch token previously taken with reserveBudget.
+//
+// The send is non-blocking: under balanced accounting a token is only
+// released for a reservation that previously succeeded, so the budget always
+// has room while the Reader is running. A full budget can therefore only be
+// observed during shutdown, where an extra token is harmless. Blocking here
+// would deadlock, because a full budget means every partition fetcher is
+// paused in reserveBudget and nobody else could ever take a token.
+func (r *Reader) releaseBudget() {
+	select {
+	case r.budget <- struct{}{}:
+	default:
+	}
+}
+
 func (r *Reader) start(offsetsByPartition map[topicPartition]int64) {
 	if r.closed {
 		// don't start child reader if parent Reader is closed
@@ -1190,10 +1261,18 @@ func (r *Reader) start(offsetsByPartition map[topicPartition]int64) {
 	r.cancel = cancel
 	r.version++
 
-	r.join.Add(len(offsetsByPartition))
+	// Two goroutines per partition: a fetcher that talks to kafka and only
+	// ever writes to the partition's own output channel, and a forwarder that
+	// relays the partition's messages and errors onto the shared r.msgs
+	// channel. Isolating each partition's output means a fetch failure (or a
+	// slow partition) can never block delivery of the other partitions.
+	r.join.Add(2 * len(offsetsByPartition))
 	for key, offset := range offsetsByPartition {
+		out := make(chan readerMessage)
+
 		go func(ctx context.Context, key topicPartition, offset int64, join *sync.WaitGroup) {
 			defer join.Done()
+			defer close(out)
 
 			(&reader{
 				dialer:           r.config.Dialer,
@@ -1209,15 +1288,80 @@ func (r *Reader) start(offsetsByPartition map[topicPartition]int64) {
 				backoffDelayMin:  r.config.ReadBackoffMin,
 				backoffDelayMax:  r.config.ReadBackoffMax,
 				version:          r.version,
-				msgs:             r.msgs,
+				out:              out,
 				stats:            r.stats,
 				isolationLevel:   r.config.IsolationLevel,
 				maxAttempts:      r.config.MaxAttempts,
+				reserveBudget:    r.reserveBudget,
+				releaseBudget:    r.releaseBudget,
 
 				// backwards-compatibility flags
 				offsetOutOfRangeError: r.config.OffsetOutOfRangeError,
 			}).run(ctx, offset)
 		}(ctx, key, offset, &r.join)
+
+		go func(ctx context.Context, out <-chan readerMessage, join *sync.WaitGroup) {
+			defer join.Done()
+			r.forward(ctx, out)
+		}(ctx, out, &r.join)
+	}
+}
+
+// forward relays messages and errors produced by a single partition onto the
+// shared r.msgs channel. It stops when the partition's fetcher closes the
+// channel or the Reader is shutting down.
+func (r *Reader) forward(ctx context.Context, out <-chan readerMessage) {
+	for {
+		select {
+		case <-ctx.Done():
+			r.drainPartitionOutput(out)
+			return
+		case <-r.stctx.Done():
+			r.drainPartitionOutput(out)
+			return
+		case m, ok := <-out:
+			if !ok {
+				return
+			}
+			select {
+			case r.msgs <- m:
+			case <-ctx.Done():
+				// The generation was torn down while the message was queued;
+				// release its token so the accounting stays balanced and
+				// another generation can use the budget, then drop any further
+				// entries the fetcher may still emit while winding down.
+				if m.holdsBudget {
+					r.releaseBudget()
+				}
+				r.drainPartitionOutput(out)
+				return
+			case <-r.stctx.Done():
+				if m.holdsBudget {
+					r.releaseBudget()
+				}
+				r.drainPartitionOutput(out)
+				return
+			}
+		}
+	}
+}
+
+// drainPartitionOutput discards entries left in a partition's output channel
+// during teardown, returning the prefetch tokens held by any undelivered
+// messages so they cannot leak across generations.
+func (r *Reader) drainPartitionOutput(out <-chan readerMessage) {
+	for {
+		select {
+		case m, ok := <-out:
+			if !ok {
+				return
+			}
+			if m.holdsBudget {
+				r.releaseBudget()
+			}
+		default:
+			return
+		}
 	}
 }
 
@@ -1238,10 +1382,18 @@ type reader struct {
 	backoffDelayMin  time.Duration
 	backoffDelayMax  time.Duration
 	version          int64
-	msgs             chan<- readerMessage
+	out              chan<- readerMessage
 	stats            *readerStats
 	isolationLevel   IsolationLevel
 	maxAttempts      int
+
+	// reserveBudget / releaseBudget mediate the parent Reader's global
+	// prefetch budget. reserveBudget is called before every fetch request so
+	// the reader pauses instead of buffering more messages when the budget is
+	// exhausted; releaseBudget returns tokens that are no longer needed (fetch
+	// errors, canceled batches, torn-down generations).
+	reserveBudget func(context.Context) bool
+	releaseBudget func()
 
 	offsetOutOfRangeError bool
 }
@@ -1251,6 +1403,10 @@ type readerMessage struct {
 	message   Message
 	watermark int64
 	error     error
+	// holdsBudget reports whether this entry occupies a prefetch token.
+	// Only delivered messages hold a token; error placeholders do not, so the
+	// consumer side must not release a token when surfacing an error.
+	holdsBudget bool
 }
 
 func (r *reader) run(ctx context.Context, offset int64) {
@@ -1488,6 +1644,17 @@ func (r *reader) initialize(ctx context.Context, offset int64) (conn *Conn, star
 }
 
 func (r *reader) read(ctx context.Context, offset int64, conn *Conn) (int64, error) {
+	// Bound prefetching: do not issue a new fetch request until a token for an
+	// unconsumed message is available. When the global budget is exhausted the
+	// partition simply pauses here, without holding a connection request or
+	// buffering more data; messages already queued on the parent Reader remain
+	// deliverable to the caller.
+	if !r.reserveBudget(ctx) {
+		// The reader was closed or the generation was torn down.
+		conn.Close()
+		return offset, ctx.Err()
+	}
+
 	r.stats.fetches.observe(1)
 	r.stats.offset.observe(offset)
 
@@ -1509,12 +1676,35 @@ func (r *reader) read(ctx context.Context, offset int64, conn *Conn) (int64, err
 	var size int64
 	var bytes int64
 
+	// reserved counts the budget tokens currently held by this fetch. One
+	// token was reserved before issuing the request, each additional message
+	// reserves another one. delivered counts the messages successfully handed
+	// off to the partition's output channel; their tokens stay in use until
+	// FetchMessage consumes them. The difference (reserved-delivered) is
+	// returned when the fetch ends, so every reserved token is released
+	// exactly once.
+	reserved := 1
+	delivered := 0
+
 	for {
 		conn.SetReadDeadline(time.Now().Add(r.readBatchTimeout))
 
 		if msg, err = batch.ReadMessage(); err != nil {
 			batch.Close()
 			break
+		}
+
+		// The first message is covered by the token reserved before the
+		// fetch. Every further message needs its own token; if the budget is
+		// exhausted the partition pauses here without dropping the message,
+		// and without blocking the other partitions' deliveries.
+		if delivered > 0 {
+			if !r.reserveBudget(ctx) {
+				batch.Close()
+				err = ctx.Err()
+				break
+			}
+			reserved++
 		}
 
 		n := int64(len(msg.Key) + len(msg.Value))
@@ -1525,6 +1715,7 @@ func (r *reader) read(ctx context.Context, offset int64, conn *Conn) (int64, err
 			batch.Close()
 			break
 		}
+		delivered++
 
 		offset = msg.Offset + 1
 		r.stats.offset.observe(offset)
@@ -1540,6 +1731,13 @@ func (r *reader) read(ctx context.Context, offset int64, conn *Conn) (int64, err
 	r.stats.readTime.observeDuration(t2.Sub(t1))
 	r.stats.fetchSize.observe(size)
 	r.stats.fetchBytes.observe(bytes)
+
+	// Return the tokens that no message owns (empty/failed batches or a
+	// message that could not be handed off). This never blocks because the
+	// budget capacity is the total number of reserved tokens.
+	for i := delivered; i < reserved; i++ {
+		r.releaseBudget()
+	}
 	return offset, err
 }
 
@@ -1550,7 +1748,7 @@ func (r *reader) readOffsets(conn *Conn) (first, last int64, err error) {
 
 func (r *reader) sendMessage(ctx context.Context, msg Message, watermark int64) error {
 	select {
-	case r.msgs <- readerMessage{version: r.version, message: msg, watermark: watermark}:
+	case r.out <- readerMessage{version: r.version, message: msg, watermark: watermark, holdsBudget: true}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1558,8 +1756,10 @@ func (r *reader) sendMessage(ctx context.Context, msg Message, watermark int64) 
 }
 
 func (r *reader) sendError(ctx context.Context, err error) error {
+	// Errors never occupy a prefetch token; holdsBudget stays false so the
+	// consumer side does not release a token that was never reserved.
 	select {
-	case r.msgs <- readerMessage{version: r.version, error: err}:
+	case r.out <- readerMessage{version: r.version, error: err}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
